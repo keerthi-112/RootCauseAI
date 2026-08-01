@@ -1,0 +1,6 @@
+[
+  {"id":"DEMO-101","summary":"Reconciliation worker exhausted memory during a large import","symptoms":"out of memory memory limit batch import","resolution":"Process input in bounded chunks and measure memory before increasing capacity."},
+  {"id":"DEMO-102","summary":"Settlement worker blocked by an upstream dependency","symptoms":"predecessor dependency hold not submitted","resolution":"Restore the prerequisite and retry only after its health check passes."},
+  {"id":"DEMO-103","summary":"Archive worker could not read its output directory","symptoms":"permission denied access denied","resolution":"Grant the runtime identity least-privilege access to the required directory."},
+  {"id":"DEMO-104","summary":"Worker crashed after a dependency upgrade","symptoms":"traceback module not found runtime exception","resolution":"Pin the compatible dependency version and add a regression test."}
+]

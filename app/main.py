@@ -1,194 +1,105 @@
-from dotenv import load_dotenv
-load_dotenv()
-
+import hmac
 import logging
-import time
+import os
 import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from pathlib import Path
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.models.schema import (
-    TicketInput,
-    RootCauseAIResponse,
-    AgentOutput,
-    FailureType,
-    ConfidenceLevel,
-)
-from app.agent.tools import load_config, Tools
-from app.agent.graph import run_RootCauseAI
+from app.agent.graph import InvestigationRequest, run_investigation
+from app.agent.nodes import InvestigationService
+from app.agent.tools import load_config
+from app.models.schema import InvestigationResponse, TicketInput
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
+CONFIG = load_config()
 
-config = None
+
+def allowed_origins() -> list[str]:
+    configured = os.getenv("ALLOWED_ORIGINS")
+    if configured is None:
+        return CONFIG["app"].get("allowed_origins", [])
+    return [origin.strip() for origin in configured.split(",") if origin.strip()]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global config
-    config = load_config("config.yaml")
-    Tools.initialize(config)
-    await Tools.initialize_mcp_tools()
-
-    logger.info("RootCauseAI service started")
+    app.state.config = CONFIG
+    app.state.service = InvestigationService(CONFIG)
     yield
-    logger.info("RootCauseAI service stopped")
 
 
-app = FastAPI(
-    title="RootCauseAI",
-    description="Agentic L1 Support Intelligence for IBM TWS Job Failures",
-    version="1.0.0",
-    lifespan=lifespan,
-)
-
+app = FastAPI(title="RootCauseAI", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    max_request_bytes = int(CONFIG["security"].get("max_request_bytes", 50_000))
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            request_bytes = int(content_length)
+        except ValueError:
+            return Response(status_code=status.HTTP_400_BAD_REQUEST, content="Invalid Content-Length header")
+        if request_bytes > max_request_bytes:
+            return Response(status_code=status.HTTP_413_CONTENT_TOO_LARGE, content="Request body too large")
+
+    request.state.request_id = str(uuid.uuid4())
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request.state.request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+def require_api_key(x_api_key: str | None) -> None:
+    if not CONFIG["security"].get("api_key_required", False):
+        return
+    expected = os.getenv("APP_API_KEY")
+    if not expected or not hmac.compare_digest(x_api_key or "", expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
 
 
 @app.get("/health")
-async def health_check():
-    return {"status": "healthy", "service": "rootcauseai"}
+async def health() -> dict[str, str]:
+    return {"status": "healthy"}
 
 
-@app.get("/vector-db/count")
-async def get_vector_db_count():
-    if Tools.vector_db:
-        return {"count": Tools.vector_db.get_count()}
-    return {"count": 0, "status": "vector db not initialized"}
+@app.get("/ready")
+async def readiness(request: Request) -> dict[str, str]:
+    incidents_file = request.app.state.service.incidents.path
+    if not incidents_file.is_file():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Incident corpus is unavailable")
+    return {"status": "ready"}
 
 
-@app.post("/ichamp/sync")
-async def sync_ichamp_tickets(start_date: str, end_date: str):
-    if not Tools.ichamp_client or not Tools.vector_db:
-        return {"error": "iChamp client or vector DB not initialized"}
-
-    tickets = Tools.ichamp_client.fetch_tickets(start_date, end_date)
-    if tickets:
-        Tools.vector_db.add_documents(tickets)
-        return {"status": "synced", "tickets_added": len(tickets)}
-    return {"status": "no tickets found"}
-
-
-@app.post("/vector-db/clear")
-async def clear_vector_db():
-    if Tools.vector_db:
-        Tools.vector_db.clear()
-        return {"status": "cleared"}
-    return {"error": "vector db not initialized"}
-
-
-@app.post("/vector-db/add")
-async def add_documents_to_vector_db(tickets: list[dict]):
-    if Tools.vector_db:
-        Tools.vector_db.add_documents(tickets)
-        return {"status": "added", "count": len(tickets)}
-    return {"error": "vector db not initialized"}
-
-
-@app.post("/investigate", response_model=RootCauseAIResponse)
-async def investigate_ticket(ticket: TicketInput):
-    start_time = time.time()
-
-    request_id = str(uuid.uuid4())
-
-    logger.info(f"Processing ticket {ticket.ticket_id} for job {ticket.job_name}")
-
+@app.post("/api/v1/investigations", response_model=InvestigationResponse)
+async def investigate(ticket: TicketInput, request: Request, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
     try:
-        result = await run_RootCauseAI(
-            ticket_id=ticket.ticket_id,
-            job_name=ticket.job_name,
-            description=ticket.description,
-            tws_log=ticket.tws_log,
-            script_name=ticket.script_name,
-            command=ticket.command,
-            request_id=request_id,
+        result = await run_investigation(
+            request.app.state.service,
+            InvestigationRequest(ticket.ticket_id, ticket.job_name, ticket.description, ticket.log_excerpt, ticket.script_name),
         )
-
-        processing_time_ms = int((time.time() - start_time) * 1000)
-
-        rec = result.get("recommendation", {})
-
-        failure_type_str = result.get("failure_type", "unknown")
-        try:
-            failure_type = FailureType(failure_type_str)
-        except ValueError:
-            failure_type = FailureType.UNKNOWN
-
-        confidence_str = rec.get("confidence", "low")
-        try:
-            confidence = ConfidenceLevel(confidence_str)
-        except ValueError:
-            confidence = ConfidenceLevel.LOW
-
-        log_analysis_status = result.get("log_analysis_status", "")
-        agent_outputs = [
-            AgentOutput(
-                agent_name="historical_search",
-                status="completed",
-                findings={"results_count": len(result.get("historical_results", []))},
-            ),
-            AgentOutput(
-                agent_name="bitbucket_context",
-                status="completed",
-                findings={"config_found": result.get("job_config") is not None},
-            ),
-            AgentOutput(
-                agent_name="edge_node_script",
-                status="completed",
-                findings={
-                    "script_retrieved": result.get("edge_node_result") is not None
-                },
-            ),
-            AgentOutput(
-                agent_name="jira_intelligence",
-                status="completed",
-                findings={"tickets_found": len(result.get("jira_results", []))},
-            ),
-            AgentOutput(
-                agent_name="log_analysis",
-                status="completed" if result.get("log_analysis") else "skipped",
-                findings={"status": log_analysis_status},
-            ),
-            AgentOutput(
-                agent_name="resolution_synthesis", status="completed", findings={}
-            ),
-        ]
-
-        response = RootCauseAIResponse(
-            request_id=request_id,
-            ticket_id=ticket.ticket_id,
-            job_name=ticket.job_name,
-            failure_type=failure_type,
-            root_cause=rec.get("root_cause", "Unknown"),
-            recommended_actions=rec.get("recommended_actions", []),
-            confidence=confidence,
-            evidence=rec.get("evidence", {}),
-            escalation_needed=rec.get("escalation_needed", False),
-            processing_time_ms=processing_time_ms,
-            log_analysis=result.get("log_analysis"),
-            agent_outputs=agent_outputs,
-        )
-
-        return response
-
-    except Exception as e:
-        logger.error(f"Error processing ticket: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        return result
+    except Exception:
+        request_id = request.state.request_id
+        logger.exception("Investigation failed request_id=%s ticket_id=%s", request_id, ticket.ticket_id)
+        raise HTTPException(status_code=500, detail=f"Investigation failed; inspect server logs for request ID {request_id}.")
 
 
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "static", html=True), name="static")

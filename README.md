@@ -1,110 +1,65 @@
 # RootCauseAI
 
- RootCauseAI is a local demo for investigating IBM TWS job failures. It serves a FastAPI backend and a static UI at the same address.
+RootCauseAI is a portfolio project that triages **synthetic** batch-processing incidents. It combines deterministic classification, local retrieval, and optional GitHub, Jira, and OpenAI enrichment. It is not an automated remediation system and must not be used with production secrets.
 
+## Architecture
 
-## Local Mode
+`Browser → FastAPI → investigation workflow → local synthetic corpus / optional GitHub / optional Jira → optional LLM analysis`
 
-The default `config.yaml` is set to local mode:
+The deterministic path always works without external credentials. External integrations are opt-in through `.env` and never block the local demo.
 
-```yaml
-run_mode: "local"
-embedding:
-  provider: "local"
-```
+## Run locally
 
-In this mode the app uses:
-
-- `ichamp_tickets_dummy.xlsx` for historical incident data
-- `data/dummy_jira_tickets.json` for Jira-style intelligence
-- `edge_node_service/dummy_scripts/` and `edge_node_service/dummy_logs/` for edge-node context
-- local sentence-transformer embeddings for vector search
-
-## Setup
-
-```bash
+```powershell
 python -m venv .venv
-./.venv/bin/pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+uvicorn app.main:app --reload
 ```
 
-## Create The Vector DB
+Open `http://localhost:8000`. API docs are available at `http://localhost:8000/docs`.
 
-Build the ChromaDB collection from the bundled dummy iChamp dataset:
+Run checks:
 
-```bash
-./.venv/bin/python scripts/create_vector_db.py --recreate
+```powershell
+python scripts/create_sample_data.py
+pytest
 ```
 
-This creates `ichamp_tickets_dummy.xlsx` with 32 dummy incidents and persists the vector store under `chroma_data/`.
+## Portfolio deployment
 
-After starting the API, verify the vector DB:
+This project can be deployed as a public synthetic-data demo. It is not intended
+to receive production logs, personal data, or credentials.
 
-```bash
-curl http://localhost:8000/vector-db/count
+```powershell
+docker compose up --build
 ```
 
-## Run The App
+The Docker image deliberately excludes `.env`, Git metadata, local virtual
+environments, tests, and fixture tooling. For a hosted deployment, configure
+environment variables through the hosting provider's secret settings rather
+than copying a local `.env` file. The frontend and API are served from the same
+origin, so `ALLOWED_ORIGINS` may remain empty. Set it to a comma-separated list
+of exact origins only if you host the frontend separately.
 
-Start the optional edge-node helper in one terminal:
+## Configuration
 
-```bash
-./.venv/bin/python edge_node_service/edge_agent.py
-```
+All non-secret defaults are in [`config.yaml`](config.yaml). Copy `.env.example` to `.env` for optional integrations:
 
-Start the  RootCauseAI UI/API in another terminal:
+- `GITHUB_TOKEN` for private GitHub repositories or higher rate limits.
+- Jira variables for live related-ticket search.
+- `OPENAI_API_KEY` plus `llm.enabled: true` for optional model-generated analysis.
+- `APP_API_KEY` to protect the API when deploying; set `security.api_key_required: true` as well.
 
-```bash
-./.venv/bin/python -m app.main
-```
+## Security and limitations
 
-Open the UI:
+- The app accepts only incident text; do not submit credentials or sensitive production logs.
+- It does not execute scripts, shell commands, or remediation actions.
+- The edge fixture server is bound to localhost and accepts only validated log filenames.
+- Local retrieval is keyword based and the bundled corpus is intentionally synthetic.
+- LLM output is optional, treated as advisory, and constrained by deterministic evidence.
 
-```text
-http://localhost:8000/
-```
+## Project quality
 
-Quick health checks:
-
-```bash
-curl http://localhost:8000/health
-curl http://localhost:8000/vector-db/count
-```
-
-The UI is served from `static/index.html` by the FastAPI app, so there is no separate frontend build step.
-
-## Dummy Investigation Values
-
-Use this scenario in the UI to hit matching dummy iChamp, Jira, script, and log data:
-
-```text
-Ticket ID:
-INC-20241104-A001
-
-Description:
-MariaDB batch reconciliation job CPU spike 96%. Job exceeded wallclock limit after slow queries against trades table. DBA alert showed missing index on account_id and job ABEND RC=134.
-
-TWS Log:
-[2024-11-04 18:15:22] ERROR: CPU usage on mariadb-prod-01 reported at 96% — DBA alert triggered
-[2024-11-04 18:17:44] WARN: Query elapsed > 120s for account_id=ACC-0078123 (elapsed=133s) — possible full table scan
-[2024-11-04 18:20:01] ERROR: DBA alert: slow query log shows SELECT * FROM trades WHERE account_id=? — NO INDEX on account_id
-
-```
-
-## API Smoke Test
-
-```bash
-curl -X POST http://localhost:8000/investigate \
-  -H "Content-Type: application/json" \
-  -d '{
-    "ticket_id": "INC-20241104-A001",
-    "job_name": "DBS_MARIADB_RECON_BATCH",
-    "script_name": "DBS_MARIADB_RECON_BATCH.py",
-    "command": "python3 /jobs/DBS_MARIADB_RECON_BATCH.py --date 2024-11-04 --mode full",
-    "description": "MariaDB batch reconciliation job CPU spike 96%. Job exceeded wallclock limit after slow queries against trades table. DBA alert showed missing index on account_id and job ABEND RC=134.",
-    "tws_log": "[2024-11-04 18:15:22] ERROR: CPU usage on mariadb-prod-01 reported at 96% — DBA alert triggered\n[2024-11-04 18:20:01] ERROR: DBA alert: slow query log shows SELECT * FROM trades WHERE account_id=? — NO INDEX on account_id\n[2024-11-04 18:22:12] ERROR: AWSBHV031E Job DBS_MARIADB_RECON_BATCH ABEND on host edge-node-01 RC=134"
-  }'
-```
-
-## Secret Hygiene
-
-Keep real credentials out of this repo. Use local environment files for sensitive values and leave `.env`, token caches, certificates, and generated vector data untracked.
+The repository includes unit/API tests, GitHub Actions CI, Docker support, and a minimal dependency list. See the code for explicit source attribution in every investigation response.

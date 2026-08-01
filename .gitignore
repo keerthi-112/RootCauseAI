@@ -1,0 +1,8 @@
+.env
+.token_cache.json
+__pycache__/
+*.py[cod]
+.venv/
+chroma_data/
+.pytest_cache/
+.coverage
