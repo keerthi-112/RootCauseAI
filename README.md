@@ -4,7 +4,9 @@ RootCauseAI is a portfolio project that triages **synthetic** batch-processing i
 
 ## Architecture
 
-`Browser → FastAPI → investigation workflow → local synthetic corpus / optional GitHub / optional Jira → optional LLM analysis`
+`Browser → FastAPI → LangGraph investigation workflow → local synthetic corpus / optional GitHub / optional Jira → optional LangChain/OpenAI analysis`
+
+LangGraph orchestrates classification, evidence retrieval, optional analysis, and recommendations. Local history, GitHub, and Jira evidence are gathered before analysis; independent external lookups run concurrently. LangChain supplies the prompt/model chain for optional OpenAI analysis.
 
 The deterministic path always works without external credentials. External integrations are opt-in through `.env` and never block the local demo.
 
@@ -50,7 +52,10 @@ All non-secret defaults are in [`config.yaml`](config.yaml). Copy `.env.example`
 - `GITHUB_TOKEN` for private GitHub repositories or higher rate limits.
 - Jira variables for live related-ticket search.
 - `OPENAI_API_KEY` plus `llm.enabled: true` for optional model-generated analysis.
+- `OPENAI_MODEL` to override the configured model for the LangChain/OpenAI analysis chain.
 - `APP_API_KEY` to protect the API when deploying; set `security.api_key_required: true` as well.
+
+For a customer deployment using MCP, the customer supplies the endpoint URLs, tool names, and credentials for their own Jira/GitHub tenant. The app forwards only the required read/search calls to those configured servers. Store tokens in the hosting platform's secret manager and inject them as environment variables; do not put production credentials in `.env`, `config.yaml`, or Git. Use Streamable HTTP MCP endpoints over HTTPS (HTTP is accepted only for localhost testing). If an MCP URL is unset, the existing direct API integration remains available. `GITHUB_MCP_TOOL` and `JIRA_MCP_TOOL` select server tool names; defaults are `get_file_contents` and `search_issues`. Set `JIRA_MCP_CLOUD_ID` if the Jira server requires it.
 
 ## Security and limitations
 
